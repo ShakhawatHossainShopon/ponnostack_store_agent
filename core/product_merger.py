@@ -1,8 +1,8 @@
-"""Cross-supplier and same-supplier product deduplication & merging engine."""
+"""Cross-supplier & smart same-supplier (Name + Price) variant merging engine."""
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import math
 import re
@@ -61,21 +61,38 @@ def product_similarity(p1: RawProduct, p2: RawProduct) -> float:
     return 0.55 * cos + 0.45 * jaccard
 
 
-def _offer_sort_key(p: RawProduct) -> tuple[int, int, float, str]:
-    """Best winner priority: in-stock first, priced (>0) first, lowest wholesale price first."""
+def _pid_num(p: RawProduct) -> int:
+    raw = str(p.supplier_product_id or p.sku or "")
+    m = re.search(r"(\d+)$", raw)
+    return int(m.group(1)) if m else 0
+
+
+def _offer_sort_key(p: RawProduct) -> tuple[int, int, float, int, str]:
+    """Best winner priority: in-stock first, priced (>0) first, lowest wholesale price first, newest PID first."""
     return (
         0 if p.in_stock else 1,
         0 if p.wholesale_price > 0 else 1,
         p.wholesale_price if p.wholesale_price > 0 else 999999.0,
+        -_pid_num(p),
         p.supplier_id,
     )
 
 
 def _collapse_same_supplier_variants(raw_products: list[RawProduct]) -> tuple[list[RawProduct], int]:
-    """Option A: Merge identical-title products within the same supplier into 1 product with variants."""
-    groups: dict[tuple[str, str, str], list[RawProduct]] = {}
+    """
+    Smart Option A: Merge identical-title + identical-price products within the same supplier
+    into 1 listing with selectable color/design Option 1..N variants.
+    Products with different prices stay SEPARATE (zero cross-price loss).
+    """
+    groups: dict[tuple[str, str, str, int, int], list[RawProduct]] = {}
     for p in raw_products:
-        key = (p.supplier_id, p.unified_category_slug, _norm_exact_key(p.clean_name))
+        key = (
+            p.supplier_id,
+            p.unified_category_slug,
+            _norm_exact_key(p.clean_name),
+            round(float(p.wholesale_price)),
+            round(float(p.retail_price)),
+        )
         groups.setdefault(key, []).append(p)
 
     collapsed: list[RawProduct] = []
@@ -116,51 +133,67 @@ def _collapse_same_supplier_variants(raw_products: list[RawProduct]) -> tuple[li
                 }
             )
 
-        base.images = merged_images[:12]
+        base.images = merged_images[:30]
         base.description = best_desc
         base.in_stock = any_in_stock
-        base.variants = design_variants[:20]
+        base.variants = design_variants
         collapsed.append(base)
 
     return collapsed, same_supplier_merged
 
 
+EXCLUDED_CATEGORY_SLUGS = {"nightwear", "home-living", "other"}
+
+
 def merge_products(
     raw_products: list[RawProduct],
-    similarity_threshold: float = 0.72,
+    similarity_threshold: float = 0.76,
 ) -> tuple[list[UnifiedProduct], int]:
-    """1) Collapse same-supplier identical-title variants, 2) Deduplicate across suppliers."""
-    collapsed, same_supplier_merged = _collapse_same_supplier_variants(raw_products)
+    """1) Filter banned categories, 2) Smart Name+Price variant grouping, 3) Cross-supplier deduplication."""
+    allowed_raw = [
+        p for p in raw_products
+        if (p.unified_category_slug or "").strip().lower() not in EXCLUDED_CATEGORY_SLUGS
+    ]
+    collapsed, same_supplier_merged = _collapse_same_supplier_variants(allowed_raw)
 
-    by_cat: dict[str, list[RawProduct]] = {}
+    by_cat: dict[str, list[RawProduct]] = defaultdict(list)
     for p in collapsed:
-        by_cat.setdefault(p.unified_category_slug, []).append(p)
+        by_cat[p.unified_category_slug].append(p)
 
     unified: list[UnifiedProduct] = []
     cross_supplier_merged = 0
 
     for cat_slug, items in by_cat.items():
         clusters: list[list[RawProduct]] = []
-        token_cache = [set(_tokenize(p.clean_name)) for p in items]
+        token_to_clusters: dict[str, list[int]] = defaultdict(list)
 
-        for idx, prod in enumerate(items):
-            p_tokens = token_cache[idx]
+        for prod in items:
+            p_tokens = set(_tokenize(prod.clean_name))
             placed = False
-            for cluster in clusters:
-                if any(existing.supplier_id == prod.supplier_id for existing in cluster):
-                    continue
-                rep = cluster[0]
-                rep_tokens = set(_tokenize(rep.clean_name))
-                if not p_tokens or not rep_tokens:
-                    continue
-                if len(p_tokens & rep_tokens) < 2:
-                    continue
-                if product_similarity(rep, prod) >= similarity_threshold:
-                    cluster.append(prod)
-                    placed = True
-                    break
+
+            if len(p_tokens) >= 2:
+                cand_counts: dict[int, int] = defaultdict(int)
+                for tok in p_tokens:
+                    for c_idx in token_to_clusters.get(tok, ()):
+                        cand_counts[c_idx] += 1
+
+                for c_idx, overlap in sorted(cand_counts.items(), key=lambda kv: kv[1], reverse=True):
+                    if overlap < 2:
+                        break
+                    cluster = clusters[c_idx]
+                    if any(existing.supplier_id == prod.supplier_id for existing in cluster):
+                        continue
+                    rep = cluster[0]
+                    if product_similarity(rep, prod) >= similarity_threshold:
+                        cluster.append(prod)
+                        placed = True
+                        break
+
             if not placed:
+                new_idx = len(clusters)
                 clusters.append([prod])
+                for tok in p_tokens:
+                    token_to_clusters[tok].append(new_idx)
 
         for cluster in clusters:
             if len(cluster) > 1:
@@ -204,41 +237,40 @@ def merge_products(
                 for o in ranked
             ]
 
-            seed = f"{cat_slug}:{winner.supplier_id}:{winner.supplier_product_id}"
-            uid = "PS-" + hashlib.md5(seed.encode("utf-8")).hexdigest()[:10].upper()
+            uid_seed = f"{cat_slug}::{_norm_exact_key(winner.clean_name)}::{round(float(winner.wholesale_price))}::{round(float(winner.retail_price))}"
+            unified_id = "PS-" + hashlib.sha1(uid_seed.encode("utf-8")).hexdigest()[:10].upper()
 
             unified.append(
                 UnifiedProduct(
-                    unified_id=uid,
+                    unified_id=unified_id,
                     name=winner.clean_name,
                     description=best_desc,
                     category=winner.unified_category,
-                    category_slug=winner.unified_category_slug,
+                    category_slug=cat_slug,
                     winner_supplier_id=winner.supplier_id,
                     winner_supplier_name=winner.supplier_name,
                     winner_product_url=winner.product_url,
-                    winner_sku=winner.sku,
+                    winner_sku=winner.sku or winner.supplier_product_id,
                     wholesale_price=winner.wholesale_price,
                     retail_price=winner.retail_price,
                     price_status=winner.price_status,
-                    in_stock=any(o.in_stock for o in ranked),
+                    in_stock=winner.in_stock,
                     stock_qty=winner.stock_qty,
                     rating=best_rating,
                     review_count=best_reviews,
-                    images=merged_images[:12],
-                    variants=best_variants[:20],
+                    images=merged_images[:30],
+                    variants=best_variants,
                     supplier_count=len(offers),
                     suppliers=offers,
                 )
             )
 
     unified.sort(
-        key=lambda p: (
-            0 if p.in_stock else 1,
-            0 if p.wholesale_price > 0 else 1,
-            -p.supplier_count,
-            p.category,
-            p.name.lower(),
+        key=lambda u: (
+            0 if u.in_stock else 1,
+            0 if u.wholesale_price > 0 else 1,
+            -u.supplier_count,
+            u.name.lower(),
         )
     )
-    return unified, (same_supplier_merged + cross_supplier_merged)
+    return unified, same_supplier_merged + cross_supplier_merged

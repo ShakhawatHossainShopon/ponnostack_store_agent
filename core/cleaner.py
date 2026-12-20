@@ -38,11 +38,11 @@ def compute_retail_price(
     wholesale_price: float,
     supplier_retail_price: float = 0.0,
     margin_percent: float = 25.0,
+    fixed_profit_bdt: float | None = None,
 ) -> float:
-    if supplier_retail_price > wholesale_price and supplier_retail_price > 0:
-        return round(supplier_retail_price, 2)
     if wholesale_price <= 0:
         return 0.0
-    raw = wholesale_price * (1.0 + margin_percent / 100.0)
-    # Round up to nearest 10 BDT for clean Bangladesh retail pricing
-    return float(math.ceil(raw / 10.0) * 10)
+    if fixed_profit_bdt is None:
+        from core.database import get_fixed_profit_bdt
+        fixed_profit_bdt = get_fixed_profit_bdt(150.0)
+    return round(float(wholesale_price) + max(0.0, float(fixed_profit_bdt)), 2)

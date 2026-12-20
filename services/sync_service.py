@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import threading
+from typing import Any, Callable
 import httpx
 
 from adapters.registry import get_active_adapters
@@ -22,6 +23,7 @@ from core.database import (
 )
 from core.models import RawProduct, SupplierCategory, SupplierFetchResult, UnifiedProduct
 from core.product_merger import merge_products
+from core.shopbase_hd import enrich_shopbase_hd_details
 
 
 def _load_cached_by_supplier() -> tuple[dict[str, list[SupplierCategory]], dict[str, list[RawProduct]]]:
@@ -171,6 +173,7 @@ def remerge_and_push_cached() -> dict[str, Any]:
         )
 
     unified_products, duplicates_merged = merge_products(raw_products)
+    hd_stats = enrich_shopbase_hd_details(unified_products)
     scan_events, diff_counts = compute_scan_diff(prev_snapshot, unified_products)
 
     stats = save_full_sync(
@@ -194,26 +197,78 @@ def remerge_and_push_cached() -> dict[str, Any]:
     return {
         "ok": True,
         "stats": stats,
+        "hd_enrichment": hd_stats,
         "events_count": len(scan_events),
         "catalog_push": push_res,
     }
 
 
+class ScanCancelledError(RuntimeError):
+    """Raised when a running scan is cancelled by the user."""
+
+
 def run_full_sync(
     include_products: bool = True,
     supplier_filter: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Run live scan for all suppliers (or one specific supplier_id), detect changes, save & push."""
-    prev_snapshot = get_previous_unified_snapshot()
-    cached_cats, cached_prods = _load_cached_by_supplier()
+    adapters = get_active_adapters()
     target_id = (supplier_filter or "").strip().lower()
     if target_id in ("", "all"):
         target_id = ""
 
+    steps: list[dict[str, Any]] = []
+    for a in adapters:
+        is_target = (not target_id) or (a.supplier_id == target_id)
+        steps.append(
+            {
+                "key": a.supplier_id,
+                "label": f"{a.supplier_name} ({a.fetch_mode})",
+                "status": "pending" if is_target else "cached",
+                "detail": "অপেক্ষমান..." if is_target else "ক্যাশ থেকে নেওয়া হবে",
+            }
+        )
+    steps.append({"key": "merge_hd", "label": "ভ্যারিয়েন্ট মার্জ ও HD ছবি", "status": "pending", "detail": "অপেক্ষমান..."})
+    steps.append({"key": "mysql_sync", "label": "MySQL স্টোর সিঙ্ক ও ডিফ", "status": "pending", "detail": "অপেক্ষমান..."})
+
+    def _emit(pct: int, label: str, stage: str) -> None:
+        if progress_cb is not None:
+            progress_cb(
+                {
+                    "progress_pct": pct,
+                    "stage": stage,
+                    "stage_label": label,
+                    "steps": [dict(s) for s in steps],
+                }
+            )
+
+    def _set_step(key: str, status: str, detail: str) -> None:
+        for s in steps:
+            if s["key"] == key:
+                s["status"] = status
+                s["detail"] = detail
+                break
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScanCancelledError("ইউজার স্ক্যানটি বন্ধ করেছেন।")
+
+    _emit(5, "স্ক্যান প্রস্তুত হচ্ছে — পূর্বের স্ন্যাপশট লোড করা হচ্ছে...", "INIT")
+    _check_cancel()
+
+    prev_snapshot = get_previous_unified_snapshot()
+    cached_cats, cached_prods = _load_cached_by_supplier()
+
     supplier_results: list[SupplierFetchResult] = []
-    for adapter in get_active_adapters():
+    total_adapters = max(1, len(adapters))
+    for idx, adapter in enumerate(adapters):
+        _check_cancel()
+        base_pct = 10 + int((idx / total_adapters) * 55)
+        done_pct = 10 + int(((idx + 1) / total_adapters) * 55)
+
         if target_id and adapter.supplier_id != target_id:
-            # Keep cached data for untouched suppliers
             s_cats = cached_cats.get(adapter.supplier_id, [])
             s_prods = cached_prods.get(adapter.supplier_id, [])
             supplier_results.append(
@@ -229,21 +284,43 @@ def run_full_sync(
                     products=s_prods,
                 )
             )
+            _set_step(adapter.supplier_id, "cached", f"ক্যাশড ({len(s_prods)} টি)")
+            _emit(done_pct, f"{adapter.supplier_name} ক্যাশ রাখা হয়েছে ({len(s_prods)} টি)", "FETCH_SUPPLIER")
         else:
+            _set_step(adapter.supplier_id, "running", "সাপ্লায়ার ডাটা সংগ্রহ চলছে...")
+            _emit(base_pct, f"{adapter.supplier_name} থেকে লাইভ প্রোডাক্ট স্ক্যান চলছে...", "FETCH_SUPPLIER")
             res = adapter.fetch_all(include_products=include_products)
-            # Safety guard: if live fetch errored, keep previous cached items for this supplier
             if res.status == "ERROR" and cached_prods.get(adapter.supplier_id):
                 res.categories = cached_cats.get(adapter.supplier_id, [])
                 res.products = cached_prods.get(adapter.supplier_id, [])
                 res.categories_count = len(res.categories)
                 res.products_count = len(res.products)
+                _set_step(adapter.supplier_id, "error", f"ত্রুটি (ক্যাশ {len(res.products)} টি রাখা হয়েছে)")
+            elif res.status == "ERROR":
+                _set_step(adapter.supplier_id, "error", (res.error or "সংযোগ ত্রুটি")[:60])
+            else:
+                _set_step(adapter.supplier_id, "done", f"{res.products_count} টি প্রোডাক্ট ({res.categories_count} ক্যাটাগরি)")
             supplier_results.append(res)
+            _emit(done_pct, f"{adapter.supplier_name} সম্পন্ন — {res.products_count} টি প্রোডাক্ট পাওয়া গেছে", "FETCH_SUPPLIER")
 
+    _check_cancel()
     raw_products: list[RawProduct] = []
     for res in supplier_results:
         raw_products.extend(res.products)
 
+    _set_step("merge_hd", "running", f"{len(raw_products)} টি র-পণ্য মার্জ হচ্ছে...")
+    _emit(72, f"মোট {len(raw_products)} টি পণ্য ক্লিনজিং ও ভ্যারিয়েন্ট মার্জ চলছে...", "MERGE")
     unified_products, duplicates_merged = merge_products(raw_products)
+
+    _check_cancel()
+    _set_step("merge_hd", "running", f"{len(unified_products)} টি পণ্যের HD ছবি ও বিবরণ যাচাই চলছে...")
+    _emit(82, f"{len(unified_products)} টি ইউনিফাইড পণ্যের HD ছবি ও সাইজ আপগ্রেড চলছে...", "HD_ENRICH")
+    hd_stats = enrich_shopbase_hd_details(unified_products)
+    _set_step("merge_hd", "done", f"{len(unified_products)} টি ইউনিফাইড · {hd_stats.get('images_upgraded', 0)} HD ছবি")
+
+    _check_cancel()
+    _set_step("mysql_sync", "running", "পরিবর্তন বিশ্লেষণ ও MySQL সিঙ্ক চলছে...")
+    _emit(90, "নতুন পণ্য, স্টক আউট ও দাম পরিবর্তন বিশ্লেষণ করা হচ্ছে...", "DIFF_SAVE")
     scan_events, diff_counts = compute_scan_diff(prev_snapshot, unified_products)
 
     scope = target_id if target_id else "all"
@@ -257,6 +334,7 @@ def run_full_sync(
         diff_counts=diff_counts,
     )
 
+    _emit(95, "MySQL ডাটাবেসে প্রোডাক্ট ও ক্যাটাগরি পুশ করা হচ্ছে...", "MYSQL_PUSH")
     push_results: dict[str, Any] = {}
     headers = {"Content-Type": "application/json"}
     if PONNOSTACK_STORE_API_KEY:
@@ -296,10 +374,22 @@ def run_full_sync(
             scan_events=scan_events,
         )
 
+    pushed_ok = bool((push_results.get("catalog_push") or {}).get("pushed", True))
+    _set_step(
+        "mysql_sync",
+        "done" if pushed_ok else "error",
+        f"সিঙ্ক সম্পন্ন ({stats.get('unified_products_count', 0)} টি · +{stats.get('new_products_count', 0)} নতুন)"
+        if pushed_ok
+        else "MySQL পুশ ব্যর্থ",
+    )
+    _emit(100, "স্ক্যান ও MySQL সিঙ্ক সফলভাবে সম্পন্ন হয়েছে!", "COMPLETED")
+
     return {
         "ok": True,
         "stats": stats,
+        "hd_enrichment": hd_stats,
         "events_count": len(scan_events),
+        "steps": steps,
         "suppliers": [
             {
                 "supplier_id": r.supplier_id,

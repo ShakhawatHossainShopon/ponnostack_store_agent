@@ -18,10 +18,55 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def get_fixed_profit_bdt(default: float = 150.0) -> float:
+    try:
+        with get_conn() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+            )
+            row = conn.execute("SELECT value FROM agent_settings WHERE key = 'fixed_profit_bdt'").fetchone()
+            if row:
+                val = float(row["value"])
+                if val >= 0:
+                    return round(val, 2)
+    except Exception:
+        pass
+    return default
+
+
+def set_fixed_profit_bdt(amount: float) -> float:
+    clean = round(max(0.0, float(amount)), 2)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_settings (key, value, updated_at) VALUES ('fixed_profit_bdt', ?, ?)",
+            (str(clean), now_iso),
+        )
+        # Keep cached raw & unified retail_price in sync for priced products
+        conn.execute(
+            "UPDATE raw_products SET retail_price = ROUND(wholesale_price + ?, 2) WHERE wholesale_price > 0",
+            (clean,),
+        )
+        conn.execute(
+            "UPDATE unified_products SET retail_price = ROUND(wholesale_price + ?, 2) WHERE wholesale_price > 0",
+            (clean,),
+        )
+    return clean
+
+
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS agent_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS supplier_categories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 supplier_id TEXT NOT NULL,
