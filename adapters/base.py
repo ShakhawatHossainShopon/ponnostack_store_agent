@@ -1,4 +1,4 @@
-"""Base adapter for simple live category fetching (no sandbox)."""
+"""Flexible universal base adapter for REST API and HTML Scraper suppliers."""
 
 from __future__ import annotations
 
@@ -8,13 +8,12 @@ from typing import Any
 from urllib.parse import urljoin
 import httpx
 
+from core.category_merger import match_unified_category
 from core.config import SUPPLIER_URLS
-from core.models import SupplierCategory, SupplierFetchResult
+from core.models import RawProduct, SupplierCategory, SupplierFetchResult
 
 
 class _CategoryLinkParser(HTMLParser):
-    """Lightweight HTML link extractor for category pages when endpoint returns HTML."""
-
     def __init__(self, base_url: str) -> None:
         super().__init__()
         self.base_url = base_url
@@ -48,10 +47,11 @@ class _CategoryLinkParser(HTMLParser):
 
 
 class BaseSupplierAdapter:
-    """Simple live category fetcher for a dropshipper site or API."""
+    """Plug-and-play supplier contract supporting categories + full products fetch."""
 
     supplier_id: str = ""
     supplier_name: str = ""
+    fetch_mode: str = "SCRAPER"  # REST_API | SCRAPER
 
     @property
     def source_url(self) -> str:
@@ -60,46 +60,64 @@ class BaseSupplierAdapter:
     def get_headers(self) -> dict[str, str]:
         return {
             "Accept": "application/json, text/html;q=0.9",
-            "User-Agent": "PonnoStackStoreAgent/1.0",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         }
 
-    def fetch_categories(self) -> SupplierFetchResult:
+    def fetch_all(self, include_products: bool = True) -> SupplierFetchResult:
         url = self.source_url
         if not url:
             return SupplierFetchResult(
                 supplier_id=self.supplier_id,
                 supplier_name=self.supplier_name,
+                fetch_mode=self.fetch_mode,
                 status="NOT_CONFIGURED",
-                error="Set supplier URL in .env to fetch live categories.",
+                error="Set supplier URL in .env to fetch live data.",
             )
 
         try:
-            with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-                resp = client.get(url, headers=self.get_headers())
-                resp.raise_for_status()
-                content_type = resp.headers.get("content-type", "").lower()
+            categories = self.fetch_categories_list(url)
+            for cat in categories:
+                u_name, u_slug = match_unified_category(cat.name)
+                cat.unified_category = u_name
+                cat.unified_category_slug = u_slug
 
-                if "application/json" in content_type or resp.text.lstrip().startswith(("[", "{")):
-                    cats = self.parse_json_categories(resp.json(), url)
-                else:
-                    cats = self.parse_html_categories(resp.text, url)
+            products: list[RawProduct] = []
+            if include_products:
+                products = self.fetch_products_list(categories)
 
             return SupplierFetchResult(
                 supplier_id=self.supplier_id,
                 supplier_name=self.supplier_name,
+                fetch_mode=self.fetch_mode,
                 status="OK",
                 source_url=url,
-                categories_count=len(cats),
-                categories=cats,
+                categories_count=len(categories),
+                products_count=len(products),
+                categories=categories,
+                products=products,
             )
         except Exception as exc:
             return SupplierFetchResult(
                 supplier_id=self.supplier_id,
                 supplier_name=self.supplier_name,
+                fetch_mode=self.fetch_mode,
                 status="ERROR",
                 source_url=url,
                 error=str(exc),
             )
+
+    def fetch_categories_list(self, url: str) -> list[SupplierCategory]:
+        with httpx.Client(timeout=25.0, follow_redirects=True) as client:
+            resp = client.get(url, headers=self.get_headers())
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "").lower()
+            if "application/json" in content_type or resp.text.lstrip().startswith(("[", "{")):
+                return self.parse_json_categories(resp.json(), url)
+            return self.parse_html_categories(resp.text, url)
+
+    def fetch_products_list(self, categories: list[SupplierCategory]) -> list[RawProduct]:
+        """Override in subclasses to fetch supplier products."""
+        return []
 
     def parse_json_categories(self, payload: Any, base_url: str) -> list[SupplierCategory]:
         items: list[Any] = []
@@ -115,10 +133,7 @@ class BaseSupplierAdapter:
         out: list[SupplierCategory] = []
         for item in items:
             if isinstance(item, str):
-                name = item.strip()
-                slug = ""
-                link = ""
-                count = None
+                name, slug, link, count = item.strip(), "", "", None
             elif isinstance(item, dict):
                 name = str(item.get("name") or item.get("title") or item.get("category_name") or "").strip()
                 slug = str(item.get("slug") or "").strip()
@@ -144,9 +159,9 @@ class BaseSupplierAdapter:
                 )
         return out
 
-    def parse_html_categories(self, html: str, base_url: str) -> list[SupplierCategory]:
+    def parse_html_categories(self, raw_html: str, base_url: str) -> list[SupplierCategory]:
         parser = _CategoryLinkParser(base_url)
-        parser.feed(html)
+        parser.feed(raw_html)
         seen: set[str] = set()
         out: list[SupplierCategory] = []
         for label, href in parser.links:

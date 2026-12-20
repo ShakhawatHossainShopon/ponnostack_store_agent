@@ -7,5 +7,6 @@ venv/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/*.json
 logs/*.log
 .DS_Store

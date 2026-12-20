@@ -1,4 +1,4 @@
-"""Minimal configuration loader for PonnoStack Store Agent."""
+"""Configuration loader for PonnoStack Store Agent."""
 
 from __future__ import annotations
 
@@ -18,13 +18,16 @@ DB_PATH = DATA_DIR / "store_agent.db"
 
 AGENT_HOST = os.getenv("AGENT_HOST", "127.0.0.1")
 AGENT_PORT = int(os.getenv("AGENT_PORT", "5070"))
+DEFAULT_MARGIN_PERCENT = float(os.getenv("DEFAULT_MARGIN_PERCENT", "25.0"))
 
 PONNOSTACK_STORE_PUSH_URL = os.getenv("PONNOSTACK_STORE_PUSH_URL", "").strip()
+PONNOSTACK_STORE_CATALOG_PUSH_URL = os.getenv("PONNOSTACK_STORE_CATALOG_PUSH_URL", "").strip()
 PONNOSTACK_STORE_API_KEY = os.getenv("PONNOSTACK_STORE_API_KEY", "").strip()
 
+DROPIFY_BD_COOKIE = os.getenv("DROPIFY_BD_COOKIE", "").strip()
+
 SUPPLIER_URLS = {
-    "dropshop_bd": os.getenv("DROPSHOP_BD_URL", "").strip(),
-    "uddoog_hub": os.getenv("UDDOOG_HUB_URL", "").strip(),
-    "reseller_express": os.getenv("RESELLER_EXPRESS_URL", "").strip(),
-    "gadget_bazaar_bd": os.getenv("GADGET_BAZAAR_URL", "").strip(),
+    "dropshipping_bd": os.getenv("DROPSHIPPING_BD_URL", "").strip(),
+    "shopbase_bd": os.getenv("SHOPBASE_BD_URL", "").strip(),
+    "dropify_bd": os.getenv("DROPIFY_BD_URL", "").strip(),
 }
