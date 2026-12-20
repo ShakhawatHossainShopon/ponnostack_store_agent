@@ -444,7 +444,20 @@ def _heartbeat_loop() -> None:
                 "scan": raw_agent.get("scan"),
                 "catalog_totals": raw_agent.get("catalog_totals"),
             }
-            httpx.post(hb_url, json={"core_data": core_data, "agent_data": clean_agent}, headers=hdrs, timeout=10.0)
+            resp = httpx.post(hb_url, json={"core_data": core_data, "agent_data": clean_agent}, headers=hdrs, timeout=10.0)
+            if resp.status_code == 200:
+                cmds = (resp.json() or {}).get("pending_commands") or []
+                for cmd in cmds:
+                    c_name = str(cmd.get("command") or "").upper()
+                    if c_name == "START_SCAN":
+                        raw_p = cmd.get("payload_json") or "{}"
+                        p_obj = json.loads(raw_p) if isinstance(raw_p, str) else (raw_p if isinstance(raw_p, dict) else {})
+                        scope = str(p_obj.get("supplier") or "all").strip().lower()
+                        if scope not in ALLOWED_SCOPES:
+                            scope = "all"
+                        start_background_scan(scope=scope, trigger="remote_web")
+                    elif c_name == "STOP_SCAN":
+                        stop_background_scan()
         except Exception:
             pass
         _heartbeat_stop.wait(25.0)
