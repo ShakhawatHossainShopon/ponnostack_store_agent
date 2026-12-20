@@ -27,6 +27,7 @@ from core.config import (
     DAILY_SCAN_HOUR_BDT,
     DAILY_SCAN_MINUTE_BDT,
     DATA_DIR,
+    PONNOSTACK_STORE_CATALOG_PUSH_URL,
     VERSION,
 )
 from core.database import (
@@ -372,6 +373,47 @@ def _fetch_core_vps_telemetry() -> dict[str, Any]:
     }
 
 
+_heartbeat_stop = threading.Event()
+
+
+def _resolve_heartbeat_url() -> str:
+    explicit = os.getenv("HEARTBEAT_PUSH_URL", "").strip()
+    if explicit:
+        return explicit
+    cat_url = (PONNOSTACK_STORE_CATALOG_PUSH_URL or "").strip()
+    if cat_url.endswith("/api/sync_catalog.php") and cat_url.startswith("https://"):
+        return cat_url.replace("/api/sync_catalog.php", "/api/agent_heartbeat.php")
+    return ""
+
+
+def _heartbeat_loop() -> None:
+    """Push compact Core-VPS + Store Agent telemetry to live hosting every 25s."""
+    hb_url = _resolve_heartbeat_url()
+    if not hb_url:
+        return
+    # Initial short wait so FastAPI finishes startup
+    if _heartbeat_stop.wait(3.0):
+        return
+    while not _heartbeat_stop.is_set():
+        try:
+            core_data = None
+            try:
+                r = httpx.get(f"{CORE_VPS_URL}/api/core/snapshot", timeout=4.0)
+                if r.status_code == 200:
+                    j = r.json()
+                    if isinstance(j.get("data"), dict):
+                        core_data = j["data"]
+            except Exception:
+                core_data = None
+
+            agent_data = full_status()
+            payload = {"core_data": core_data, "agent_data": agent_data}
+            httpx.post(hb_url, json=payload, timeout=10.0)
+        except Exception:
+            pass
+        _heartbeat_stop.wait(25.0)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global _scheduler
@@ -397,9 +439,14 @@ async def lifespan(_: FastAPI):
             replace_existing=True,
         )
         _scheduler.start()
+
+    _heartbeat_stop.clear()
+    hb_thread = threading.Thread(target=_heartbeat_loop, name="zellomarket-heartbeat", daemon=True)
+    hb_thread.start()
     try:
         yield
     finally:
+        _heartbeat_stop.set()
         if _scheduler and _scheduler.running:
             _scheduler.shutdown(wait=False)
             _scheduler = None
