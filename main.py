@@ -460,7 +460,8 @@ def _heartbeat_loop() -> None:
                         stop_background_scan()
         except Exception:
             pass
-        _heartbeat_stop.wait(25.0)
+        # Push every 5s while a scan is actively running for smooth live progress; 25s when idle
+        _heartbeat_stop.wait(5.0 if _scan_state.get("running") else 25.0)
 
 
 @asynccontextmanager
