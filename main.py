@@ -387,11 +387,11 @@ def _resolve_heartbeat_url() -> str:
 
 
 def _heartbeat_loop() -> None:
-    """Push compact Core-VPS + Store Agent telemetry to live hosting every 25s."""
+    """Push compact, WAF-safe Core-VPS + Store Agent telemetry to live hosting every 25s."""
     hb_url = _resolve_heartbeat_url()
     if not hb_url:
         return
-    # Initial short wait so FastAPI finishes startup
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0", "Accept": "application/json"}
     if _heartbeat_stop.wait(3.0):
         return
     while not _heartbeat_stop.is_set():
@@ -400,15 +400,51 @@ def _heartbeat_loop() -> None:
             try:
                 r = httpx.get(f"{CORE_VPS_URL}/api/core/snapshot", timeout=4.0)
                 if r.status_code == 200:
-                    j = r.json()
-                    if isinstance(j.get("data"), dict):
-                        core_data = j["data"]
+                    raw_core = (r.json() or {}).get("data") or {}
+                    if isinstance(raw_core, dict) and raw_core:
+                        raw_svcs = (raw_core.get("services") or {}).get("services") or []
+                        clean_svcs = [
+                            {
+                                "service_id": s.get("service_id"),
+                                "display_name": s.get("display_name"),
+                                "local_port": s.get("local_port"),
+                                "runtime_status": s.get("runtime_status"),
+                                "health_ok": s.get("health_ok"),
+                                "version": s.get("version"),
+                                "ram_mb": s.get("ram_mb"),
+                                "uptime_seconds": s.get("uptime_seconds"),
+                                "pid": s.get("pid"),
+                            }
+                            for s in raw_svcs
+                            if isinstance(s, dict)
+                        ]
+                        core_data = {
+                            "version": raw_core.get("version"),
+                            "lan_ip": raw_core.get("lan_ip"),
+                            "vps_status": raw_core.get("vps_status"),
+                            "state_code": raw_core.get("state_code"),
+                            "vps_mode": raw_core.get("vps_mode"),
+                            "lid_state": raw_core.get("lid_state"),
+                            "power": raw_core.get("power"),
+                            "system_health": raw_core.get("system_health"),
+                            "services": {
+                                "total_count": (raw_core.get("services") or {}).get("total_count", len(clean_svcs)),
+                                "running_count": (raw_core.get("services") or {}).get("running_count", 0),
+                                "services": clean_svcs,
+                            },
+                        }
             except Exception:
                 core_data = None
 
-            agent_data = full_status()
-            payload = {"core_data": core_data, "agent_data": agent_data}
-            httpx.post(hb_url, json=payload, timeout=10.0)
+            raw_agent = full_status()
+            clean_agent = {
+                "agent": raw_agent.get("agent"),
+                "suppliers": raw_agent.get("suppliers"),
+                "scheduler": raw_agent.get("scheduler"),
+                "scan": raw_agent.get("scan"),
+                "catalog_totals": raw_agent.get("catalog_totals"),
+            }
+            httpx.post(hb_url, json={"core_data": core_data, "agent_data": clean_agent}, headers=hdrs, timeout=10.0)
         except Exception:
             pass
         _heartbeat_stop.wait(25.0)
