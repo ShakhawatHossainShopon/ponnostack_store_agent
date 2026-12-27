@@ -39,6 +39,7 @@ from core.database import (
     list_unified_products,
     set_fixed_profit_bdt,
 )
+from services.social_poster import get_social_status, poll_and_publish_due_posts
 from services.sync_service import ScanCancelledError, run_full_sync
 
 STARTED_AT = time.time()
@@ -460,6 +461,13 @@ def _heartbeat_loop() -> None:
                         stop_background_scan()
         except Exception:
             pass
+
+        # Poll & auto-publish due ZelloMarket multi-photo Facebook posts (non-blocking thread)
+        try:
+            threading.Thread(target=poll_and_publish_due_posts, name="zellomarket-social-poll", daemon=True).start()
+        except Exception:
+            pass
+
         # Push every 5s while a scan is actively running for smooth live progress; 25s when idle
         _heartbeat_stop.wait(5.0 if _scan_state.get("running") else 25.0)
 
@@ -712,6 +720,16 @@ def get_products(
         limit=limit,
     )
     return {"count": len(items), "products": items}
+
+
+@app.get("/social/status")
+def social_poster_status():
+    return {"ok": True, "social": get_social_status()}
+
+
+@app.post("/social/poll")
+def social_poster_poll_now():
+    return poll_and_publish_due_posts()
 
 
 if __name__ == "__main__":
